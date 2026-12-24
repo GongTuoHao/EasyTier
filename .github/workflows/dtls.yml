@@ -18,44 +18,48 @@ jobs:
     with:
       dtls: true
 
-  build:
-    name: Build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+  gui:
+    uses: ./.github/workflows/gui.yml
+    with:
+      dtls: true
+    secrets: inherit
+
+  mobile:
+    uses: ./.github/workflows/mobile.yml
+    with:
+      dtls: true
+    secrets: inherit
+
+  release:
+    needs: [core, gui, mobile]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-
-      - uses: ./.github/actions/prepare-build
+      - uses: actions/download-artifact@v5
         with:
-          target: ${{ matrix.target }}
-          gui: false
-          pnpm: false
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build core and CLI with DTLS
-        run: cargo build --locked --release --target ${{ matrix.target }} -p easytier --features dtls --bin easytier-core --bin easytier-cli
-
-      - name: Check binaries and preserve executable permissions
-        shell: bash
-        working-directory: target/${{ matrix.target }}/release
+          path: artifacts
+      - name: Validate all 34 upstream assets and generate SHA256SUMS
+        id: package
+        run: bash .github/scripts/package-dtls.sh
+      - name: Create draft for this exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.package.outputs.tag }}
+          MAC_SIGNED: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          CUSTOM_ANDROID_KEY: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
         run: |
-          ./easytier-core --version
-          ./easytier-cli --help > /dev/null
-          tar -czf EasyTier-DTLS-${{ matrix.target }}.tar.gz easytier-core easytier-cli
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: EasyTier-DTLS-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/EasyTier-DTLS-*.tar.gz
-          if-no-files-found: error
-          retention-days: 14
+          {
+            echo "EasyTier DTLS — $GITHUB_SHA"
+            echo "34 packages. Verify downloads with SHA256SUMS."
+            if [[ "$MAC_SIGNED" != true ]]; then
+              echo "macOS packages are not Developer ID signed or notarized."
+            fi
+            if [[ "$CUSTOM_ANDROID_KEY" != true ]]; then
+              echo "Android packages use a publicly available test key. Do not distribute as trusted production builds."
+            fi
+          } > notes.md
+          gh release create "$TAG" dist-release/* --draft --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md

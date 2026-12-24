@@ -1,6 +1,11 @@
 name: EasyTier Mobile
 
 on:
+  workflow_call:
+    inputs:
+      dtls:
+        type: boolean
+        default: false
   workflow_dispatch:
   push:
     branches: ["develop", "main", "releases/**"]
@@ -10,7 +15,7 @@ on:
 
 concurrency:
   # A new PR or branch push must not cancel a full build.
-  group: ${{ github.workflow }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'releases/')) && 'full' || 'check' }}-${{ github.event.pull_request.number || github.ref }}
+  group: mobile-${{ github.workflow }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'releases/')) && 'full' || 'check' }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -34,7 +39,7 @@ jobs:
         "easytier-web/frontend-lib/**", ".github/workflows/mobile.yml",
         ".github/actions/**"]
     outputs:
-      full_build: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'releases/') }}
+      full_build: ${{ inputs.dtls || github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'releases/') }}
       # Release builds must run even if they only change release metadata.
       should_skip: >-
         ${{
@@ -45,12 +50,12 @@ jobs:
               steps.path_filter.outputs.relevant != 'true'
             )
           ) &&
-          github.event_name != 'workflow_dispatch' &&
+          inputs.dtls != true && github.event_name != 'workflow_dispatch' &&
           !startsWith(github.ref_name, 'releases/')
         }}
     steps:
       - id: skip_check
-        if: github.event_name != 'workflow_dispatch' && !startsWith(github.ref_name, 'releases/')
+        if: inputs.dtls != true && github.event_name != 'workflow_dispatch' && !startsWith(github.ref_name, 'releases/')
         uses: fkirc/skip-duplicate-actions@v5
         with:
           concurrent_skipping: 'same_content_newer'
@@ -69,7 +74,7 @@ jobs:
 
   build-mobile:
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         ARCH: ${{ fromJSON(needs.pre_job.outputs.full_build == 'true' && '["aarch64", "armv7", "i686", "x86_64"]' || '["aarch64"]') }}
     runs-on: ubuntu-latest
@@ -82,6 +87,18 @@ jobs:
     if: needs.pre_job.outputs.should_skip != 'true'    
     steps:
       - uses: actions/checkout@v5
+
+      - name: Enable DTLS in the Tauri application
+        if: inputs.dtls
+        shell: python
+        run: |
+          from pathlib import Path
+          manifest = Path("easytier-gui/src-tauri/Cargo.toml")
+          source = manifest.read_text(encoding="utf-8")
+          old = 'features = ["system-proxy"]'
+          if source.count(old) != 1:
+              raise SystemExit("Check the easytier dependency in the GUI manifest")
+          manifest.write_text(source.replace(old, 'features = ["system-proxy", "dtls"]'), encoding="utf-8")
 
       - name: Set current ref as env variable
         run: |
@@ -125,6 +142,21 @@ jobs:
       - name: Check Android ARM64
         if: needs.pre_job.outputs.full_build != 'true'
         run: cargo check --locked --lib --target "$TARGET" --package easytier-gui --features custom-protocol
+
+      - name: Configure Android signing
+        if: inputs.dtls
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PROPERTIES: ${{ secrets.ANDROID_KEYSTORE_PROPERTIES_BASE64 }}
+        run: |
+          if [[ -z "$KEYSTORE" && -z "$PROPERTIES" ]]; then
+            echo "::warning::Using the repository test key for draft APKs"
+            exit 0
+          fi
+          test -n "$KEYSTORE" && test -n "$PROPERTIES" || exit 1
+          cd easytier-gui/src-tauri/gen/android
+          printf '%s' "$KEYSTORE" | base64 -d > app/upload-keystore.jks
+          printf '%s' "$PROPERTIES" | base64 -d > keystore.properties
 
       - name: Build
         if: needs.pre_job.outputs.full_build == 'true'

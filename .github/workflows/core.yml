@@ -266,6 +266,17 @@ jobs:
           # unpin only together with a zig bump.
           tool: cargo-zigbuild@0.23.2
 
+      # nix 0.26 lacks LoongArch ioctl constants. webrtc-util's conn
+      # feature doesn't need ioctl. Patch a job-local copy, never the cache.
+      - name: Limit webrtc-util's nix features on LoongArch
+        if: inputs.dtls && startsWith(matrix.TARGET, 'loongarch64-')
+        run: |
+          manifest=$(cargo metadata --locked --format-version 1 --filter-platform "$TARGET" --features easytier/dtls |
+            jq -er '.packages[] | select(.name == "webrtc-util" and .version == "0.11.0") | .manifest_path')
+          cp -R "$(dirname "$manifest")" "$RUNNER_TEMP/webrtc-util"
+          sed -i '/^\[target\..*\.dependencies\.nix\]$/a default-features = false\nfeatures = ["net"]' "$RUNNER_TEMP/webrtc-util/Cargo.toml"
+          printf '\n[patch.crates-io.webrtc-util]\npath = "%s"\n' "$RUNNER_TEMP/webrtc-util" >> .cargo/config.toml
+
       - name: Build
         if: ${{ !contains(matrix.TARGET, 'mips') }}
         run: |          

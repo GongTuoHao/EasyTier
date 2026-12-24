@@ -404,6 +404,7 @@ pub enum UdpSessionLayerControl {
 
 #[derive(Debug)]
 pub struct UdpSession {
+    pub(crate) punch_dtls_nonce: Option<u64>,
     local_addr: SocketAddr,
     peer_addr: SocketAddr,
     kind: UdpSessionKind,
@@ -582,6 +583,10 @@ impl Drop for UdpSessionCleanup {
 }
 
 impl UdpSession {
+    pub fn punch_dtls_nonce(&self) -> Option<u64> {
+        self.punch_dtls_nonce
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new<S>(
         socket: Arc<S>,
@@ -621,6 +626,7 @@ impl UdpSession {
             peer_addr,
             kind,
             codec,
+            punch_dtls_nonce: None,
             incoming: TokioMutex::new(rings.session_recv_rx),
             outgoing: TokioMutex::new(rings.session_send_tx),
             closed: rings.close_rx,
@@ -655,6 +661,7 @@ impl UdpSession {
             outgoing,
             closed,
             _cleanup,
+            punch_dtls_nonce: _,
         } = self;
         UdpSessionTunnelParts {
             local_addr,

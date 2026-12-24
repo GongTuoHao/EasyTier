@@ -480,6 +480,176 @@ mod tests {
         check_core_listener("dtls").await;
     }
 
+    fn test_ip_packet() -> Vec<u8> {
+        let source_ip = "10.250.0.1".parse().unwrap();
+        let destination_ip = "10.250.0.2".parse().unwrap();
+        let mut ip_packet = vec![0u8; 28];
+        {
+            let mut ipv4 = Ipv4Packet::new_unchecked(&mut ip_packet);
+            ipv4.set_version(4);
+            ipv4.set_header_len(20);
+            ipv4.set_total_len(28);
+            ipv4.set_hop_limit(64);
+            ipv4.set_next_header(IpProtocol::Udp);
+            ipv4.set_src_addr(source_ip);
+            ipv4.set_dst_addr(destination_ip);
+        }
+        {
+            let mut udp = UdpPacket::new_unchecked(&mut ip_packet[20..]);
+            udp.set_src_port(10000);
+            udp.set_dst_port(10001);
+            udp.set_len(8);
+            udp.fill_checksum(
+                &IpAddress::Ipv4(source_ip),
+                &IpAddress::Ipv4(destination_ip),
+            );
+        }
+        Ipv4Packet::new_unchecked(&mut ip_packet).fill_checksum();
+        ip_packet
+    }
+
+    #[cfg(feature = "dtls")]
+    #[tokio::test]
+    async fn dtls_three_nodes_switch_routes_and_reconnect() {
+        use crate::socket::udp::RuntimeUdpSocketFactory;
+        use easytier_core::{
+            connectivity::transport::{ConnectedTransport, ConnectedUdpSession},
+            socket::udp::{
+                UdpBindOptions, UdpSessionLayer, VirtualUdpSocket, VirtualUdpSocketFactory,
+            },
+        };
+        use std::time::Duration;
+        let node = |id: u8| {
+            let ctx = get_mock_global_ctx_with_network(Some(NetworkIdentity::new(
+                "dtls-route".into(),
+                "shared-secret".into(),
+            )));
+            ctx.set_ipv4(Some(format!("10.250.0.{id}/24").parse().unwrap()));
+            let mut cfg = test_core_instance_config(&ctx);
+            let c = &mut cfg.connectivity;
+            c.initial_peers.clear();
+            c.listeners = (id == 3).then(|| {
+                ListenerRuntimeConfig::new(
+                    vec!["dtls://127.0.0.1:0".parse().unwrap()],
+                    false,
+                    c.direct.tcp_bind.context.clone(),
+                )
+            });
+            c.runtime = Default::default();
+            c.stun.udp_servers.clear();
+            c.stun.udp_v6_servers.clear();
+            c.stun.tcp_servers.clear();
+            c.manual = Default::default();
+            c.direct.testing = true;
+            let (tx, rx) = create_host_packet_channel();
+            let adapters =
+                runtime_core_host_adapters(ctx.clone(), CoreProcessRuntime::new(), Arc::new(tx));
+            (
+                NativeCoreInstance::new(cfg, adapters).unwrap(),
+                rx,
+                runtime_client_protocol_upgrader(ctx),
+            )
+        };
+        let (a, _rx_a, client) = node(1);
+        let (b, mut rx, server) = node(2);
+        let (relay, _rx_s, _) = node(3);
+        relay.start().await.unwrap();
+        a.start().await.unwrap();
+        b.start().await.unwrap();
+        let url = relay.running_listeners().pop().unwrap();
+        a.add_connector(url.clone()).unwrap();
+        b.add_connector(url).unwrap();
+        let map = a.peer_manager().get_peer_map();
+        let packet = test_ip_packet();
+        for direct in [false, true, false, true] {
+            if direct {
+                let bind = || {
+                    RuntimeUdpSocketFactory.bind_udp(UdpBindOptions::port_bound_listener(
+                        "127.0.0.1:0".parse().unwrap(),
+                    ))
+                };
+                let incoming = bind().await.unwrap();
+                // Model a port-translating NAT. Replies must return through the
+                // original mapping, and the first SYN is deliberately lost.
+                let inside = incoming.local_addr().unwrap();
+                let mapping = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let addr = mapping.local_addr().unwrap();
+                let forward = tokio::spawn(async move {
+                    let mut buf = [0; 2048];
+                    let (_, outside) = mapping.recv_from(&mut buf).await.unwrap();
+                    loop {
+                        let (len, src) = mapping.recv_from(&mut buf).await.unwrap();
+                        let dest = if src == outside {
+                            inside
+                        } else if src == inside {
+                            outside
+                        } else {
+                            continue;
+                        };
+                        mapping.send_to(&buf[..len], dest).await.unwrap();
+                    }
+                });
+                let mapping_guard = tokio_util::task::AbortOnDropHandle::new(forward);
+                let right = Arc::new(UdpSessionLayer::new(incoming));
+                let left = Arc::new(UdpSessionLayer::new(bind().await.unwrap()));
+                let (dial, accept) = tokio::time::timeout(Duration::from_secs(4), async {
+                    tokio::join!(left.connect_punched(addr, true), right.accept())
+                })
+                .await
+                .unwrap();
+                let dial = dial.unwrap();
+                let accept = accept.unwrap();
+                assert!(dial.punch_dtls_nonce().is_some());
+                assert_eq!(dial.punch_dtls_nonce(), accept.punch_dtls_nonce());
+                let (outbound, inbound) = tokio::join!(
+                    client.upgrade_client(
+                        ConnectedTransport::Udp(ConnectedUdpSession::new(dial, left)),
+                        format!("dtls-punch://{addr}?client").parse().unwrap()
+                    ),
+                    server.upgrade_client(
+                        ConnectedTransport::Udp(ConnectedUdpSession::new(
+                            accept,
+                            (right, mapping_guard)
+                        )),
+                        format!("dtls-punch://{addr}?server").parse().unwrap()
+                    ),
+                );
+                let (dialed, accepted) = tokio::join!(
+                    a.peer_manager().add_client_tunnel(outbound.unwrap()),
+                    b.peer_manager().add_tunnel_as_server(inbound.unwrap()),
+                );
+                accepted.unwrap();
+                assert_eq!(dialed.unwrap().0, b.peer_id());
+            }
+            let hop = if direct { b.peer_id() } else { relay.peer_id() };
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    if map.list_routes().await.get(&b.peer_id()).map(|p| *p) == Some(hop) {
+                        a.packet_plane()
+                            .send_ip_packet(HostPacket::copy_from_payload(&packet))
+                            .await
+                            .unwrap();
+                        if let Ok(Some(received)) =
+                            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                        {
+                            assert_eq!(received, packet);
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("route did not converge and deliver traffic");
+            if direct {
+                map.close_peer(b.peer_id()).await.unwrap();
+            }
+        }
+        a.stop().await;
+        b.stop().await;
+        relay.stop().await;
+    }
+
     async fn check_core_listener(scheme: &str) {
         let global_a = get_mock_global_ctx_with_network(Some(NetworkIdentity::new(
             "portable-connect-listen".to_owned(),
@@ -557,30 +727,7 @@ mod tests {
         .await
         .expect("portable core instances did not connect through the core listener");
 
-        let source_ip = "10.250.0.1".parse().unwrap();
-        let destination_ip = "10.250.0.2".parse().unwrap();
-        let mut ip_packet = vec![0u8; 28];
-        {
-            let mut ipv4 = Ipv4Packet::new_unchecked(&mut ip_packet);
-            ipv4.set_version(4);
-            ipv4.set_header_len(20);
-            ipv4.set_total_len(28);
-            ipv4.set_hop_limit(64);
-            ipv4.set_next_header(IpProtocol::Udp);
-            ipv4.set_src_addr(source_ip);
-            ipv4.set_dst_addr(destination_ip);
-        }
-        {
-            let mut udp = UdpPacket::new_unchecked(&mut ip_packet[20..]);
-            udp.set_src_port(10000);
-            udp.set_dst_port(10001);
-            udp.set_len(8);
-            udp.fill_checksum(
-                &IpAddress::Ipv4(source_ip),
-                &IpAddress::Ipv4(destination_ip),
-            );
-        }
-        Ipv4Packet::new_unchecked(&mut ip_packet).fill_checksum();
+        let ip_packet = test_ip_packet();
         let received = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 instance_a

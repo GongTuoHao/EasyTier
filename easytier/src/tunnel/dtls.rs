@@ -557,6 +557,64 @@ use easytier_core::{
     socket::SocketListener,
 };
 
+use easytier_core::{connectivity::transport::ConnectedUdpSession, socket::udp::UdpSessionSocket};
+
+// Keep the session layer and the punched NAT binding alive for the tunnel lifetime.
+struct PunchDatagrams {
+    socket: ConnectedUdpSession,
+    address: SocketAddr,
+}
+
+#[async_trait]
+impl Conn for PunchDatagrams {
+    async fn connect(&self, target: SocketAddr) -> std::result::Result<(), ConnError> {
+        if target != self.address {
+            return Err(ConnError::ErrAddrNotUdpAddr);
+        }
+        Ok(())
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> std::result::Result<usize, ConnError> {
+        Ok(self.socket.session().recv(buf).await?)
+    }
+
+    async fn recv_from(
+        &self,
+        buf: &mut [u8],
+    ) -> std::result::Result<(usize, SocketAddr), ConnError> {
+        Ok((self.recv(buf).await?, self.address))
+    }
+
+    async fn send(&self, buf: &[u8]) -> std::result::Result<usize, ConnError> {
+        Ok(self.socket.session().send(buf).await?)
+    }
+
+    async fn send_to(
+        &self,
+        buf: &[u8],
+        target: SocketAddr,
+    ) -> std::result::Result<usize, ConnError> {
+        self.connect(target).await?;
+        self.send(buf).await
+    }
+
+    fn local_addr(&self) -> std::result::Result<SocketAddr, ConnError> {
+        Ok(self.socket.session().local_addr()?)
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        Some(self.address)
+    }
+
+    async fn close(&self) -> std::result::Result<(), ConnError> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+}
+
 struct DtlsClient(Option<Key>);
 
 pub(crate) fn client_adapter(
@@ -568,7 +626,7 @@ pub(crate) fn client_adapter(
 #[async_trait]
 impl ClientProtocolUpgrader<RuntimeTcpSocket> for DtlsClient {
     fn supports_scheme(&self, scheme: &str) -> bool {
-        scheme == SCHEME
+        scheme == SCHEME || (scheme == "dtls-punch" && self.0.is_some())
     }
     fn connect_timeout(&self, scheme: &str) -> Option<Duration> {
         self.supports_scheme(scheme).then_some(HANDSHAKE_TIMEOUT)
@@ -576,8 +634,34 @@ impl ClientProtocolUpgrader<RuntimeTcpSocket> for DtlsClient {
     async fn upgrade_client(
         &self,
         connected: ConnectedTransport<RuntimeTcpSocket>,
-        _url: url::Url,
+        url: url::Url,
     ) -> anyhow::Result<Box<dyn Tunnel>> {
+        if let ConnectedTransport::Udp(socket) = connected {
+            anyhow::ensure!(
+                url.scheme() == "dtls-punch",
+                "expected DTLS punch negotiation"
+            );
+            let client = match url.query() {
+                Some("client") => true,
+                Some("server") => false,
+                _ => anyhow::bail!("missing DTLS punch role"),
+            };
+            let nonce = socket
+                .session()
+                .punch_dtls_nonce()
+                .ok_or_else(|| anyhow::anyhow!("missing DTLS punch nonce"))?;
+            let secret = self
+                .0
+                .ok_or_else(|| anyhow::anyhow!("missing DTLS network secret"))?;
+            let key = tag(&secret, b"udp-punch-v1", &[&nonce.to_le_bytes()]);
+            let address = socket.session().peer_addr()?;
+            let conn = Arc::new(PunchDatagrams { socket, address });
+            return timeout(HANDSHAKE_TIMEOUT, secure_tunnel(conn, address, key, client))
+                .await
+                .map_err(|_| anyhow::anyhow!("DTLS punch timeout"))
+                .and_then(|result| result.map_err(anyhow::Error::from))
+                .inspect_err(|reason| tracing::warn!(?address, client, %reason, "DTLS punch failed; retaining existing routes"));
+        }
         let ConnectedTransport::Tcp(socket) = connected else {
             anyhow::bail!("DTLS requires TCP control")
         };

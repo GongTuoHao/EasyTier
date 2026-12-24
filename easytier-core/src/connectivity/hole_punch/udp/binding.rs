@@ -143,6 +143,7 @@ where
     ) -> Self {
         let stun_mapper = stun.clone();
         let stun_info: Arc<dyn StunInfoProvider> = stun;
+        let dtls_v1 = protocol.supports_scheme("dtls-punch");
         let transport_sink = Arc::new(ProtocolUdpHolePunchTransportSink::new(
             protocol,
             peer_source.clone(),
@@ -158,7 +159,10 @@ where
         let sym_punch_lock = UdpSymPunchLock::default();
         let client = UdpHolePunchConnector::new(
             peer_source.clone(),
-            Arc::new(PeerRpcUdpHolePunchSignaling::new(peer_source.clone())),
+            Arc::new(PeerRpcUdpHolePunchSignaling::new(
+                peer_source.clone(),
+                dtls_v1,
+            )),
             transport_sink.clone(),
             runtime.clone(),
             stun_info.clone(),
@@ -172,6 +176,7 @@ where
                 transport_sink,
                 sym_punch_lock,
                 runtime,
+                dtls_v1,
             ),
             client,
             peer_source,
@@ -441,11 +446,12 @@ where
         &self,
         socket: Arc<Self::Socket>,
         remote: SocketAddr,
+        dtls_v1: bool,
     ) -> anyhow::Result<UdpPunchSocket> {
         self.validate_socket_route(socket.socket_context(), remote)
             .await?;
         let layer = self.session_layer(socket);
-        let session = layer.connect(remote).await?;
+        let session = layer.connect_punched(remote, dtls_v1).await?;
         if session.peer_addr()? != remote {
             tracing::debug!(
                 recv_addr = ?session.peer_addr()?,

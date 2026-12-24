@@ -185,6 +185,14 @@ where
         &self,
         remote_addr: SocketAddr,
     ) -> Result<UdpSession, UdpSessionConnectError> {
+        self.connect_punched(remote_addr, false).await
+    }
+
+    pub async fn connect_punched(
+        &self,
+        remote_addr: SocketAddr,
+        dtls_v1: bool,
+    ) -> Result<UdpSession, UdpSessionConnectError> {
         let local_addr = self.socket.local_addr()?;
         let magic = rand::random();
         let (control_tx, mut control_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
@@ -227,6 +235,7 @@ where
                 remote_addr,
                 conn_id,
                 magic,
+                dtls_v1,
                 &mut control_rx,
                 &mut sack_rx,
             )
@@ -245,7 +254,7 @@ where
 
                 let close =
                     UdpSessionClose::easy_tier(key, rings.close_tx.clone(), self.sessions.clone());
-                Ok(UdpSession::new(
+                let mut session = UdpSession::new(
                     self.socket.clone(),
                     local_addr,
                     key.peer_addr,
@@ -255,7 +264,9 @@ where
                     rings,
                     close,
                     self.session_shutdown_tx.subscribe(),
-                ))
+                );
+                session.punch_dtls_nonce = dtls_v1.then_some(magic);
+                Ok(session)
             }
             Err(err) => Err(err),
         }
@@ -318,10 +329,17 @@ where
         remote_addr: SocketAddr,
         conn_id: u32,
         magic: u64,
+        dtls_v1: bool,
         control_rx: &mut mpsc::Receiver<UdpConnectControl>,
         sack_rx: &mut watch::Receiver<Option<UdpSessionSack>>,
     ) -> Result<UdpSessionSack, UdpSessionConnectError> {
-        let syn_packet = new_syn_packet(conn_id, magic).into_bytes();
+        let syn_packet = if dtls_v1 {
+            let body = [magic.to_le_bytes().as_slice(), super::packet::DTLS_V1].concat();
+            super::packet::session_syn(conn_id, &body)
+        } else {
+            new_syn_packet(conn_id, magic)
+        }
+        .into_bytes();
         self.socket.send_to(&syn_packet, remote_addr).await?;
 
         let timeout = crate::foundation::time::sleep(UDP_SESSION_CONNECT_TIMEOUT);
@@ -836,7 +854,8 @@ where
     S: VirtualUdpSocket,
 {
     let payload = packet.udp_payload();
-    if payload.len() != 8 {
+    let dtls_v1 = payload.get(8..) == Some(super::packet::DTLS_V1);
+    if payload.len() != 8 && !dtls_v1 {
         tracing::warn!(
             payload_len = payload.len(),
             ?remote_addr,
@@ -880,7 +899,7 @@ where
     let rings = create_udp_session_rings();
     sessions.insert(key, udp_session_registry_entry(&rings));
     let close = UdpSessionClose::easy_tier(key, rings.close_tx.clone(), sessions.clone());
-    let session = UdpSession::new(
+    let mut session = UdpSession::new(
         socket.clone(),
         local_addr,
         key.peer_addr,
@@ -891,6 +910,7 @@ where
         close,
         session_shutdown,
     );
+    session.punch_dtls_nonce = dtls_v1.then_some(magic);
     tokio::spawn(async move {
         if let Err(err) =
             send_to_with_pinned_source(socket.as_ref(), &sack_packet, remote_addr, src_ip).await

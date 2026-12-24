@@ -72,6 +72,7 @@ fn select_listener_response_from_rpc(
     response: SelectPunchListenerResponse,
 ) -> Result<CoreSelectPunchListenerResponse, UdpHolePunchSignalError> {
     Ok(CoreSelectPunchListenerResponse {
+        dtls_v1: response.dtls_v1,
         transaction_id: response.transaction_id,
         listener_mapped_addr: SocketAddr::from(
             response
@@ -85,6 +86,7 @@ fn select_listener_response_to_rpc(
     response: CoreSelectPunchListenerResponse,
 ) -> SelectPunchListenerResponse {
     SelectPunchListenerResponse {
+        dtls_v1: response.dtls_v1,
         listener_mapped_addr: Some(response.listener_mapped_addr.into()),
         transaction_id: response.transaction_id,
     }
@@ -154,6 +156,7 @@ fn both_easy_symmetric_response_from_rpc(
     response: SendPunchPacketBothEasySymResponse,
 ) -> CoreSendPunchPacketBothEasySymResponse {
     CoreSendPunchPacketBothEasySymResponse {
+        dtls_v1: response.dtls_v1,
         is_busy: response.is_busy,
         base_mapped_addr: response.base_mapped_addr.map(SocketAddr::from),
     }
@@ -163,6 +166,7 @@ fn both_easy_symmetric_response_to_rpc(
     response: CoreSendPunchPacketBothEasySymResponse,
 ) -> SendPunchPacketBothEasySymResponse {
     SendPunchPacketBothEasySymResponse {
+        dtls_v1: response.dtls_v1,
         is_busy: response.is_busy,
         base_mapped_addr: response.base_mapped_addr.map(Into::into),
     }
@@ -185,6 +189,7 @@ pub(super) struct PeerRpcUdpHolePunchSignaling<P>
 where
     P: UdpHolePunchRpcSource,
 {
+    dtls_v1: bool,
     rpc_source: Arc<P>,
 }
 
@@ -204,8 +209,11 @@ impl<P> PeerRpcUdpHolePunchSignaling<P>
 where
     P: UdpHolePunchRpcSource,
 {
-    pub(super) fn new(rpc_source: Arc<P>) -> Self {
-        Self { rpc_source }
+    pub(super) fn new(rpc_source: Arc<P>, dtls_v1: bool) -> Self {
+        Self {
+            rpc_source,
+            dtls_v1,
+        }
     }
 
     fn rpc_stub(
@@ -252,6 +260,8 @@ where
             .await
             .map_err(map_rpc_error)?;
 
+        let mut response = response;
+        response.dtls_v1 &= self.dtls_v1;
         select_listener_response_from_rpc(response)
     }
 
@@ -313,6 +323,8 @@ where
             .await
             .map_err(map_rpc_error)?;
 
+        let mut response = response;
+        response.dtls_v1 &= self.dtls_v1;
         Ok(both_easy_symmetric_response_from_rpc(response))
     }
 }
@@ -322,6 +334,7 @@ where
     R: UdpHolePunchRuntime,
     T: UdpHolePunchTransportSink + 'static,
 {
+    dtls_v1: bool,
     inner: CoreUdpHolePunchServer<R, T>,
 }
 
@@ -335,9 +348,10 @@ where
         transport_sink: Arc<T>,
         sym_punch_lock: UdpSymPunchLock,
         runtime: Arc<R>,
+        dtls_v1: bool,
     ) -> Arc<Self> {
         let inner = CoreUdpHolePunchServer::new(runtime, stun, transport_sink, sym_punch_lock);
-        Arc::new(Self { inner })
+        Arc::new(Self { inner, dtls_v1 })
     }
 
     pub(super) async fn start(&self) {
@@ -492,6 +506,8 @@ where
         .await
         .map_err(signal_error_to_rpc_error)?;
 
+        let mut response = response;
+        response.dtls_v1 = self.dtls_v1;
         Ok(select_listener_response_to_rpc(response))
     }
 
@@ -549,6 +565,8 @@ where
         .await
         .map_err(signal_error_to_rpc_error)?;
 
+        let mut response = response;
+        response.dtls_v1 = self.dtls_v1;
         Ok(both_easy_symmetric_response_to_rpc(response))
     }
 }
@@ -600,6 +618,7 @@ mod tests {
 
         let mapped_addr = "198.51.100.1:31001".parse().unwrap();
         let response = select_listener_response_to_rpc(CoreSelectPunchListenerResponse {
+            dtls_v1: true,
             listener_mapped_addr: mapped_addr,
             transaction_id: Some(0),
         });
@@ -609,6 +628,7 @@ mod tests {
             SelectPunchListenerResponse::decode(legacy_response.encode_to_vec().as_slice())
                 .unwrap();
         let response = select_listener_response_from_rpc(response).unwrap();
+        assert!(!response.dtls_v1);
         assert_eq!(response.listener_mapped_addr, mapped_addr);
         assert_eq!(response.transaction_id, None);
     }
@@ -643,6 +663,7 @@ mod tests {
 
         let mapped_addr: SocketAddr = "198.51.100.1:31001".parse().unwrap();
         let core_response = CoreSelectPunchListenerResponse {
+            dtls_v1: true,
             listener_mapped_addr: mapped_addr,
             transaction_id: Some(0),
         };
@@ -777,6 +798,7 @@ mod tests {
         assert_eq!(hard_symmetric_response_from_rpc(hard_rpc), hard_response);
 
         let both_response = CoreSendPunchPacketBothEasySymResponse {
+            dtls_v1: true,
             is_busy: true,
             base_mapped_addr: Some("198.51.100.8:31008".parse().unwrap()),
         };

@@ -209,6 +209,7 @@ message SelectPunchListenerRequest {
 }
 
 message SelectPunchListenerResponse {
+  bool dtls_v1 = 3;
   common.SocketAddr listener_mapped_addr = 1;
   // Echoed only after source observation is registered; absent on older peers.
   optional uint32 transaction_id = 2;
@@ -257,6 +258,7 @@ message SendPunchPacketBothEasySymRequest {
 }
 
 message SendPunchPacketBothEasySymResponse {
+  bool dtls_v1 = 3;
   // is doing punch with other peer
   bool is_busy = 1;
   common.SocketAddr base_mapped_addr = 2;

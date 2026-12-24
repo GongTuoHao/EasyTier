@@ -283,6 +283,7 @@ where
         }
 
         Ok(SelectPunchListenerResponse {
+            dtls_v1: false,
             listener_mapped_addr: selected.mapped_addr,
             transaction_id: request.transaction_id,
         })
@@ -899,6 +900,7 @@ where
     ) -> anyhow::Result<SendPunchPacketBothEasySymResponse> {
         tracing::info!("send_punch_packet_both_easy_sym start");
         let busy_resp = Ok(SendPunchPacketBothEasySymResponse {
+            dtls_v1: false,
             is_busy: true,
             base_mapped_addr: None,
         });
@@ -1013,6 +1015,7 @@ where
 
         *locked_task = Some(AbortOnDropHandle::new(task));
         Ok(SendPunchPacketBothEasySymResponse {
+            dtls_v1: false,
             is_busy: false,
             base_mapped_addr: Some(cur_mapped_addr),
         })
@@ -1158,6 +1161,7 @@ mod tests {
             &self,
             socket: Arc<Self::Socket>,
             remote: SocketAddr,
+            _dtls_v1: bool,
         ) -> anyhow::Result<UdpPunchSocket> {
             let session =
                 UdpSession::identity_standalone(socket, remote, UdpSessionKind::EasyTierMux)?;

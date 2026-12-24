@@ -44,13 +44,19 @@ where
 }
 
 pub fn new_syn_packet(conn_id: u32, magic: u64) -> ZCPacket {
+    session_syn(conn_id, &magic.to_le_bytes())
+}
+
+pub(super) const DTLS_V1: &[u8] = b"ETD1";
+
+pub(super) fn session_syn(conn_id: u32, body: &[u8]) -> ZCPacket {
     new_udp_packet(
         |header| {
             header.msg_type = UdpPacketType::Syn as u8;
             header.conn_id.set(conn_id);
-            header.len.set(8);
+            header.len.set(body.len() as u16);
         },
-        &magic.to_le_bytes(),
+        body,
     )
 }
 

@@ -134,7 +134,8 @@ where
     // The session layer owns receive while connecting. A reachable listener can
     // reply to SYN's actual source even when the STUN candidate differs.
     for _ in 0..2 {
-        let connect = runtime.connect_with_socket(local_socket.clone(), remote_mapped_addr);
+        let connect =
+            runtime.connect_with_socket(local_socket.clone(), remote_mapped_addr, resp.dtls_v1);
         tokio::pin!(connect);
         loop {
             tokio::select! {
@@ -299,6 +300,7 @@ where
         packet: &[u8],
         tid: u32,
         remote_mapped_addr: SocketAddr,
+        dtls_v1: bool,
         punch_task: &AbortOnDropHandle<T>,
     ) -> anyhow::Result<Option<UdpPunchSocket>> {
         let mut ret_socket = None;
@@ -319,7 +321,7 @@ where
 
             match self
                 .runtime
-                .connect_with_socket(socket.socket.clone(), remote_mapped_addr)
+                .connect_with_socket(socket.socket.clone(), remote_mapped_addr, dtls_v1)
                 .await
             {
                 Ok(socket) => {
@@ -365,7 +367,7 @@ where
             let socket = self.runtime.bind_direct_connect_udp().await?;
             if let Ok(socket) = self
                 .runtime
-                .connect_with_socket(socket, remote_mapped_addr)
+                .connect_with_socket(socket, remote_mapped_addr, resp.dtls_v1)
                 .await
             {
                 return Ok(Some(socket));
@@ -405,7 +407,14 @@ where
                 ),
             ));
             let ret_socket = self
-                .check_hole_punch_result(&udp_array, &packet, tid, remote_mapped_addr, &punch_task)
+                .check_hole_punch_result(
+                    &udp_array,
+                    &packet,
+                    tid,
+                    remote_mapped_addr,
+                    resp.dtls_v1,
+                    &punch_task,
+                )
                 .await?;
 
             let task_ret = punch_task.await;
@@ -427,7 +436,14 @@ where
                 port_index,
             )));
         let ret_socket = self
-            .check_hole_punch_result(&udp_array, &packet, tid, remote_mapped_addr, &punch_task)
+            .check_hole_punch_result(
+                &udp_array,
+                &packet,
+                tid,
+                remote_mapped_addr,
+                resp.dtls_v1,
+                &punch_task,
+            )
             .await?;
 
         let punch_task_result = punch_task.await;
@@ -565,9 +581,11 @@ where
                 // The peer may still be receiving raw HolePunch packets. Keep
                 // probing this candidate until it switches to a session listener.
                 send_from_local(socket.socket.as_ref(), &punch_packet, remote_mapped_addr).await?;
-                let connect = self
-                    .runtime
-                    .connect_with_socket(socket.socket.clone(), remote_mapped_addr);
+                let connect = self.runtime.connect_with_socket(
+                    socket.socket.clone(),
+                    remote_mapped_addr,
+                    remote_ret.dtls_v1,
+                );
                 tokio::pin!(connect);
                 loop {
                     tokio::select! {
@@ -646,7 +664,7 @@ mod tests {
                     .push_back((data.to_vec(), addr));
                 self.incoming_notify.notify_one();
             }
-            if data.len() == 16 && data[4] == crate::packet::UdpPacketType::Syn as u8 {
+            if matches!(data.len(), 16 | 20) && data[4] == crate::packet::UdpPacketType::Syn as u8 {
                 if self.required_punch_packets.load(Ordering::Relaxed) != 0 {
                     return Ok(data.len());
                 }
@@ -655,7 +673,7 @@ mod tests {
                     return Ok(data.len());
                 }
                 let conn_id = u32::from_le_bytes(data[..4].try_into().unwrap());
-                let magic = u64::from_le_bytes(data[8..].try_into().unwrap());
+                let magic = u64::from_le_bytes(data[8..16].try_into().unwrap());
                 self.incoming.lock().unwrap().push_back((
                     crate::socket::udp::new_sack_packet(conn_id, magic)
                         .into_bytes()
@@ -750,9 +768,10 @@ mod tests {
             &self,
             socket: Arc<Self::Socket>,
             remote: SocketAddr,
+            dtls_v1: bool,
         ) -> anyhow::Result<UdpPunchSocket> {
             let layer = Arc::new(crate::socket::udp::UdpSessionLayer::new(socket));
-            let session = layer.connect(remote).await?;
+            let session = layer.connect_punched(remote, dtls_v1).await?;
             Ok(UdpPunchSocket::new(session, remote, layer))
         }
     }
@@ -862,6 +881,7 @@ mod tests {
 
     struct RecordingSignaling {
         listener_requests: tokio::sync::Mutex<Vec<SelectPunchListener>>,
+        dtls_v1: bool,
         confirm_transaction_id: bool,
         easy_requests: tokio::sync::Mutex<Vec<SendPunchPacketEasySym>>,
         hard_requests: tokio::sync::Mutex<Vec<SendPunchPacketHardSym>>,
@@ -879,6 +899,7 @@ mod tests {
             runtime.drop_syn_packets = drop_syn_packets;
             let runtime = Arc::new(runtime);
             let mut signaling = RecordingSignaling::new(0);
+            signaling.dtls_v1 = confirm_transaction_id;
             signaling.confirm_transaction_id = confirm_transaction_id;
             let signaling = Arc::new(signaling);
             let result = tokio::time::timeout(
@@ -910,7 +931,15 @@ mod tests {
                     .all(|(_, addr)| *addr == SocketAddr::from(([127, 0, 0, 1], 30000)))
             );
             drop(sent);
-            drop(result);
+            assert_eq!(
+                result
+                    .into_connected()
+                    .0
+                    .session()
+                    .punch_dtls_nonce()
+                    .is_some(),
+                confirm_transaction_id
+            );
         }
     }
 
@@ -963,11 +992,13 @@ mod tests {
         fn new(next_port_index: u32) -> Self {
             Self {
                 listener_requests: tokio::sync::Mutex::new(Vec::new()),
+                dtls_v1: false,
                 confirm_transaction_id: true,
                 easy_requests: tokio::sync::Mutex::new(Vec::new()),
                 hard_requests: tokio::sync::Mutex::new(Vec::new()),
                 both_requests: tokio::sync::Mutex::new(Vec::new()),
                 both_response: super::super::SendPunchPacketBothEasySymResponse {
+                    dtls_v1: false,
                     is_busy: false,
                     base_mapped_addr: Some(SocketAddr::from(([127, 0, 0, 1], 40144))),
                 },
@@ -997,6 +1028,7 @@ mod tests {
                 .flatten();
             self.listener_requests.lock().await.push(request);
             Ok(super::super::SelectPunchListenerResponse {
+                dtls_v1: self.dtls_v1,
                 listener_mapped_addr: SocketAddr::from(([127, 0, 0, 1], 30000)),
                 transaction_id,
             })
@@ -1175,7 +1207,7 @@ mod tests {
             .unwrap();
             array.remove_interest_tid(tid);
             let connected = runtime
-                .connect_with_socket(punched.socket, remote)
+                .connect_with_socket(punched.socket, remote, false)
                 .await
                 .unwrap();
             // Model a successful UDP handshake followed by failed peer admission.
@@ -1225,6 +1257,7 @@ mod tests {
         let stun = Arc::new(MockStunInfoProvider::default());
         let signaling = Arc::new(RecordingSignaling::new(0).with_both_response(
             super::super::SendPunchPacketBothEasySymResponse {
+                dtls_v1: false,
                 is_busy: true,
                 base_mapped_addr: None,
             },

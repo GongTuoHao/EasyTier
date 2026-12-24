@@ -97,6 +97,7 @@ pub struct SelectPunchListener {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectPunchListenerResponse {
+    pub dtls_v1: bool,
     pub listener_mapped_addr: SocketAddr,
     pub transaction_id: Option<u32>,
 }
@@ -146,6 +147,7 @@ pub struct SendPunchPacketBothEasySym {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendPunchPacketBothEasySymResponse {
+    pub dtls_v1: bool,
     pub is_busy: bool,
     pub base_mapped_addr: Option<SocketAddr>,
 }
@@ -258,8 +260,15 @@ impl<TcpSocket: 'static, T> ProtocolUdpHolePunchTransportSink<TcpSocket, T> {
     async fn upgrade(
         &self,
         connected: ConnectedUdpSession,
-        requested_url: url::Url,
+        mut requested_url: url::Url,
+        client: bool,
     ) -> anyhow::Result<Box<dyn Tunnel>> {
+        if connected.session().punch_dtls_nonce().is_some() {
+            requested_url
+                .set_scheme("dtls-punch")
+                .map_err(|_| anyhow::anyhow!("invalid punch URL"))?;
+            requested_url.set_query(Some(if client { "client" } else { "server" }));
+        }
         self.protocol
             .upgrade_client(ConnectedTransport::Udp(connected), requested_url)
             .await
@@ -277,7 +286,7 @@ where
         connected: ConnectedUdpSession,
         requested_url: url::Url,
     ) -> anyhow::Result<()> {
-        let tunnel = self.upgrade(connected, requested_url).await?;
+        let tunnel = self.upgrade(connected, requested_url, true).await?;
         self.tunnel_sink
             .add_client_tunnel(tunnel, PeerConnectionOrigin::UdpHolePunch)
             .await
@@ -288,7 +297,7 @@ where
         connected: ConnectedUdpSession,
         requested_url: url::Url,
     ) -> anyhow::Result<()> {
-        let tunnel = self.upgrade(connected, requested_url).await?;
+        let tunnel = self.upgrade(connected, requested_url, false).await?;
         self.tunnel_sink
             .add_server_tunnel(tunnel, PeerConnectionOrigin::UdpHolePunch)
             .await
@@ -349,6 +358,7 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
         &self,
         socket: Arc<Self::Socket>,
         remote: SocketAddr,
+        dtls_v1: bool,
     ) -> anyhow::Result<UdpPunchSocket>;
 }
 
@@ -424,6 +434,11 @@ mod tests {
             let ConnectedTransport::Udp(connected) = connected else {
                 anyhow::bail!("expected UDP transport");
             };
+            if connected.session().punch_dtls_nonce().is_some() {
+                assert_eq!(requested_url.scheme(), "dtls-punch");
+                anyhow::bail!("failed {} handshake", requested_url.query().unwrap());
+            }
+            assert_eq!(requested_url.scheme(), "udp");
             Ok(crate::connectivity::protocol::raw::upgrade_connected_udp(
                 connected,
                 requested_url,
@@ -488,6 +503,31 @@ mod tests {
         assert_eq!(protocol.upgrades.load(Ordering::Relaxed), 2);
         assert_eq!(tunnel_sink.clients.load(Ordering::Relaxed), 1);
         assert_eq!(tunnel_sink.servers.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_dtls_punch_never_admits_a_raw_udp_tunnel() {
+        let protocol = Arc::new(MockProtocol::default());
+        let tunnels = Arc::new(MockTunnelSink::default());
+        let sink =
+            ProtocolUdpHolePunchTransportSink::<(), _>::new(protocol.clone(), tunnels.clone());
+        for role in ["client", "server"] {
+            let mut socket = punched_socket(1000, 2000);
+            socket.session.punch_dtls_nonce = Some(123);
+            let (session, url) = socket.into_connected();
+            let result = if role == "client" {
+                sink.add_client_transport(session, url).await
+            } else {
+                sink.add_server_transport(session, url).await
+            };
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!("failed {role} handshake")
+            );
+        }
+        assert_eq!(protocol.upgrades.load(Ordering::Relaxed), 2);
+        assert_eq!(tunnels.clients.load(Ordering::Relaxed), 0);
+        assert_eq!(tunnels.servers.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

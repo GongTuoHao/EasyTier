@@ -1,0 +1,60 @@
+name: EasyTier DTLS
+
+on:
+  push:
+    branches: [codex/dtls-main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dtls-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            ext: ''
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            ext: .exe
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/prepare-build
+        with:
+          target: ${{ matrix.target }}
+          gui: false
+          pnpm: false
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build core and CLI with DTLS
+        run: cargo build --locked --release --target ${{ matrix.target }} -p easytier --features dtls --bin easytier-core --bin easytier-cli
+
+      - name: Check binaries and preserve executable permissions
+        shell: bash
+        working-directory: target/${{ matrix.target }}/release
+        run: |
+          ./easytier-core${{ matrix.ext }} --version
+          ./easytier-cli${{ matrix.ext }} --help > /dev/null
+          tar -czf EasyTier-DTLS-${{ matrix.target }}.tar.gz easytier-core${{ matrix.ext }} easytier-cli${{ matrix.ext }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EasyTier-DTLS-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/EasyTier-DTLS-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14

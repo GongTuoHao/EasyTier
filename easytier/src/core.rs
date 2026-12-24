@@ -815,6 +815,15 @@ impl Cli {
                 continue;
             }
 
+            #[cfg(feature = "dtls")]
+            if l.starts_with("dtls://") {
+                let url = url::Url::parse(&l)?;
+                if url.port().is_none() {
+                    anyhow::bail!("DTLS listener requires an explicit port: {}", l);
+                }
+                parsed.push(l);
+                continue;
+            }
             let (scheme, rest) = l.split_once(':').unwrap_or((&l, ""));
             let Ok(scheme) = scheme.parse::<IpScheme>() else {
                 anyhow::bail!("invalid listener: {}", l);

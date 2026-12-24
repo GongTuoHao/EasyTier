@@ -26,6 +26,9 @@ pub mod stats;
 pub mod tcp;
 pub mod udp;
 
+#[cfg(feature = "dtls")]
+pub(crate) mod dtls;
+
 #[cfg(feature = "faketcp")]
 pub mod fake_tcp;
 
@@ -349,6 +352,8 @@ pub enum TunnelScheme {
     Ip(IpScheme),
     #[cfg(unix)]
     Unix,
+    #[cfg(feature = "dtls")]
+    Dtls,
     // Only for connector
     Http,
     Https,

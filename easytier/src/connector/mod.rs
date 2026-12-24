@@ -278,6 +278,26 @@ pub async fn create_connector_by_url(
             }
             connector
         }
+        #[cfg(feature = "dtls")]
+        TunnelScheme::Dtls => {
+            let key =
+                tunnel::dtls::network_key(global_ctx.get_network_identity()).ok_or_else(|| {
+                    TunnelError::InvalidAddr("DTLS requires a network secret".to_owned())
+                })?;
+            let resolved = resolve_connector_socket_addr(&url, global_ctx, ip_version).await?;
+            effective_connector_ip_version = resolved.ip_version;
+            let mut connector = tunnel::dtls::DtlsTunnelConnector::new(url, key).boxed();
+            connector.set_resolved_addr(resolved.addr);
+            if global_ctx.config.get_flags().bind_device {
+                set_bind_addr_for_peer_connector(
+                    &mut connector,
+                    resolved.addr.is_ipv4(),
+                    global_ctx,
+                )
+                .await;
+            }
+            connector
+        }
         #[cfg(unix)]
         TunnelScheme::Unix => tunnel::unix::UnixSocketTunnelConnector::new(url).boxed(),
         TunnelScheme::Http | TunnelScheme::Https => {

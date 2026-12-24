@@ -334,12 +334,29 @@ impl UdpProxy {
                     true,
                 );
                 let _g = self.global_ctx.net_ns.guard();
-                Ok(Arc::new(UdpNatEntry::new(
+                let entry = UdpNatEntry::new(
                     hdr.from_peer_id.get(),
                     hdr.to_peer_id.get(),
                     nat_key.src_socket,
                     denied,
-                )?))
+                )?;
+                #[cfg(target_os = "linux")]
+                if dst_socket.ip().is_loopback() && let Some(socket) = &entry.socket {
+                    use nix::sys::socket::{getsockopt, setsockopt, sockopt};
+
+                    // Size the socket before the local application can send its first burst.
+                    const REQUESTED: usize = 2 * 1024 * 1024;
+                    if getsockopt(socket, sockopt::RcvBuf).unwrap_or(0) < 2 * REQUESTED {
+                        let _ = setsockopt(socket, sockopt::RcvBuf, &REQUESTED);
+                        if getsockopt(socket, sockopt::RcvBuf).unwrap_or(0) < 2 * REQUESTED
+                            && let Err(error) =
+                                setsockopt(socket, sockopt::RcvBufForce, &REQUESTED)
+                        {
+                            tracing::debug!(%error, "could not enlarge local UDP proxy receive buffer");
+                        }
+                    }
+                }
+                Ok(Arc::new(entry))
             })
             .ok()?
             .clone();

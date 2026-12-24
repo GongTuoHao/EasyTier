@@ -52,6 +52,14 @@ pub fn create_listener_by_url(
             #[cfg(feature = "faketcp")]
             IpScheme::FakeTcp => tunnel::fake_tcp::FakeTcpTunnelListener::new(l.clone()).boxed(),
         },
+        #[cfg(feature = "dtls")]
+        TunnelScheme::Dtls => {
+            let key =
+                tunnel::dtls::network_key(global_ctx.get_network_identity()).ok_or_else(|| {
+                    tunnel::TunnelError::InvalidAddr("DTLS requires a network secret".to_owned())
+                })?;
+            tunnel::dtls::DtlsTunnelListener::new(l.clone(), key).boxed()
+        }
         #[cfg(unix)]
         TunnelScheme::Unix => tunnel::unix::UnixSocketTunnelListener::new(l.clone()).boxed(),
         _ => return Err(Error::InvalidUrl(l.to_string())),

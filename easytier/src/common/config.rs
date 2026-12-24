@@ -23,8 +23,16 @@ use crate::tunnel::IpScheme;
 #[cfg(feature = "management")]
 pub use easytier_core::management::{config_source_from_rpc, config_source_to_rpc};
 
+// Explicit endpoints also include schemes that must not be auto-bound by a bare port.
+pub(crate) fn endpoint_protocols() -> impl Iterator<Item = String> {
+    let protocols = IpScheme::VARIANTS.iter().map(ToString::to_string);
+    #[cfg(feature = "dtls")]
+    let protocols = protocols.chain(std::iter::once("dtls".to_owned()));
+    protocols
+}
+
 pub fn mapped_listener_policy() -> MappedListenerPolicy {
-    MappedListenerPolicy::new(IpScheme::VARIANTS.iter().map(ToString::to_string))
+    MappedListenerPolicy::new(endpoint_protocols())
 }
 
 pub fn parse_mapped_listener_urls(

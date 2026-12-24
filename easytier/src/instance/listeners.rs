@@ -10,7 +10,11 @@ use easytier_core::socket::SocketListener;
 use crate::common::netns::NetNS;
 use crate::socket::tcp::RuntimeTcpSocket;
 
-pub(crate) struct RuntimeExternalListenerFactory;
+#[derive(Default)]
+pub(crate) struct RuntimeExternalListenerFactory {
+    #[cfg(feature = "dtls")]
+    pub(crate) dtls_key: Option<[u8; 32]>,
+}
 
 impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
     for RuntimeExternalListenerFactory
@@ -18,6 +22,7 @@ impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
     #[allow(clippy::match_like_matches_macro)]
     fn supports_scheme(&self, scheme: &str) -> bool {
         match scheme {
+            "dtls" => cfg!(feature = "dtls"),
             "faketcp" => cfg!(feature = "faketcp"),
             "unix" => cfg!(unix),
             _ => false,
@@ -29,6 +34,11 @@ impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
         request: ExternalListenerRequest,
     ) -> Box<dyn SocketListener<Accepted = AcceptedTransport<RuntimeTcpSocket>>> {
         match request.url.scheme() {
+            #[cfg(feature = "dtls")]
+            "dtls" => Box::new(crate::tunnel::dtls::DtlsTunnelListener::new(
+                request.url,
+                self.dtls_key,
+            )),
             #[cfg(feature = "faketcp")]
             "faketcp" => Box::new(RuntimeFakeTcpSocketListener::new(
                 request.url,
@@ -170,7 +180,8 @@ mod tests {
 
     #[test]
     fn external_listener_capabilities_follow_native_build() {
-        let factory = RuntimeExternalListenerFactory;
+        let factory = RuntimeExternalListenerFactory::default();
+        assert_eq!(factory.supports_scheme("dtls"), cfg!(feature = "dtls"));
 
         assert_eq!(
             factory.supports_scheme("faketcp"),

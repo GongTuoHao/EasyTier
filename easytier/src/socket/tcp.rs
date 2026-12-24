@@ -40,6 +40,15 @@ pub struct RuntimeTcpSocket {
 }
 
 impl RuntimeTcpSocket {
+    #[cfg(feature = "dtls")]
+    pub(crate) fn into_tcp(self) -> anyhow::Result<TcpStream> {
+        match self.inner {
+            RuntimeTcpSocketInner::Tcp(stream) => Ok(stream),
+            #[cfg(any(unix, feature = "faketcp"))]
+            _ => anyhow::bail!("DTLS requires a TCP control socket"),
+        }
+    }
+
     pub(crate) fn new(stream: TcpStream) -> Self {
         if let Err(error) = stream.set_nodelay(true) {
             tracing::warn!(?error, "set_nodelay failed for tcp stream");

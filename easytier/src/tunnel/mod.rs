@@ -1,14 +1,26 @@
 use std::{collections::hash_map::DefaultHasher, hash::Hasher, net::SocketAddr};
 
-#[cfg(any(feature = "faketcp", feature = "websocket", feature = "wireguard"))]
+#[cfg(any(
+    feature = "dtls",
+    feature = "faketcp",
+    feature = "websocket",
+    feature = "wireguard"
+))]
 use crate::common::dns::socket_addrs;
 use crate::common::error::Error;
 use derive_more::{From, TryInto};
-#[cfg(any(feature = "faketcp", feature = "websocket", feature = "wireguard"))]
+#[cfg(any(
+    feature = "dtls",
+    feature = "faketcp",
+    feature = "websocket",
+    feature = "wireguard"
+))]
 use easytier_core::tunnel::{IpVersion, TunnelError};
 use strum::{Display, EnumString, IntoStaticStr, VariantArray};
 
 pub mod common;
+#[cfg(feature = "dtls")]
+pub(crate) mod dtls;
 pub(crate) mod protocol;
 
 #[cfg(feature = "wireguard")]
@@ -34,7 +46,12 @@ pub fn build_url_from_socket_addr(addr: &String, scheme: &str) -> url::Url {
 }
 
 #[async_trait::async_trait]
-#[cfg(any(feature = "faketcp", feature = "websocket", feature = "wireguard"))]
+#[cfg(any(
+    feature = "dtls",
+    feature = "faketcp",
+    feature = "websocket",
+    feature = "wireguard"
+))]
 pub(crate) trait FromUrl {
     async fn from_url(url: url::Url, ip_version: IpVersion) -> Result<Self, TunnelError>
     where
@@ -42,7 +59,12 @@ pub(crate) trait FromUrl {
 }
 
 #[async_trait::async_trait]
-#[cfg(any(feature = "faketcp", feature = "websocket", feature = "wireguard"))]
+#[cfg(any(
+    feature = "dtls",
+    feature = "faketcp",
+    feature = "websocket",
+    feature = "wireguard"
+))]
 impl FromUrl for SocketAddr {
     async fn from_url(url: url::Url, ip_version: IpVersion) -> Result<Self, TunnelError> {
         let addrs = socket_addrs(&url, || {
@@ -162,6 +184,8 @@ pub enum TunnelScheme {
     Ip(IpScheme),
     #[cfg(unix)]
     Unix,
+    #[cfg(feature = "dtls")]
+    Dtls,
     // Only for connector
     Http,
     Https,

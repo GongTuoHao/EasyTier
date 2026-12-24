@@ -240,7 +240,10 @@ fn configure_runtime_core_host_adapters(
         adapters.wrapped_transports = runtime_wrapped_transport_engines(&host_config);
     }
     adapters.protocol = Some(runtime_client_protocol_upgrader(global_ctx.clone()));
-    adapters.external_listener_factory = Some(Arc::new(RuntimeExternalListenerFactory));
+    adapters.external_listener_factory = Some(Arc::new(RuntimeExternalListenerFactory {
+        #[cfg(feature = "dtls")]
+        dtls_key: crate::tunnel::dtls::network_key(global_ctx.get_network_identity()),
+    }));
     adapters.server_protocol = Some(runtime_server_protocol_upgrader(global_ctx.clone()));
     #[cfg(feature = "upnp")]
     if host_config.upnp_enabled {
@@ -468,6 +471,16 @@ mod tests {
 
     #[tokio::test]
     async fn portable_core_instances_connect_through_core_tcp_listener() {
+        check_core_listener("tcp").await;
+    }
+
+    #[cfg(feature = "dtls")]
+    #[tokio::test]
+    async fn portable_core_instances_connect_through_dtls_listener() {
+        check_core_listener("dtls").await;
+    }
+
+    async fn check_core_listener(scheme: &str) {
         let global_a = get_mock_global_ctx_with_network(Some(NetworkIdentity::new(
             "portable-connect-listen".to_owned(),
             "shared-secret".to_owned(),
@@ -483,7 +496,7 @@ mod tests {
         let mut config_a = test_core_instance_config(&global_a);
         config_a.connectivity.initial_peers.clear();
         config_a.connectivity.listeners = Some(ListenerRuntimeConfig::new(
-            vec!["tcp://127.0.0.1:0".parse().unwrap()],
+            vec![format!("{scheme}://127.0.0.1:0").parse().unwrap()],
             false,
             config_a.connectivity.direct.tcp_bind.context.clone(),
         ));
@@ -526,6 +539,7 @@ mod tests {
         start_a.unwrap();
         start_b.unwrap();
         let listener = instance_a.running_listeners().pop().unwrap();
+        assert_eq!(listener.scheme(), scheme);
         instance_b.add_connector(listener).unwrap();
 
         let peer_a_id = instance_a.peer_id();

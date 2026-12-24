@@ -97,9 +97,11 @@ impl SmoltcpPlane {
                 Some(BufferSize {
                     tcp_rx_size: 1024 * 128,
                     tcp_tx_size: 1024 * 128,
-                    udp_rx_size: 1024 * 128,
+                    // The reactor can enqueue a burst before a UDP forward task runs.
+                    // Leave room for several such bursts in each receive socket.
+                    udp_rx_size: 256 * 1024,
                     udp_tx_size: 1024 * 128,
-                    udp_rx_meta_size: 128,
+                    udp_rx_meta_size: 256,
                     udp_tx_meta_size: 128,
                 }),
             ),

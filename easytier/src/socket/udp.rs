@@ -46,6 +46,8 @@ pub(crate) fn new_runtime_udp_session_listener(
 pub struct RuntimeUdpSocket {
     socket: Arc<UdpSocket>,
     context: SocketContext,
+    #[cfg(target_os = "linux")]
+    proxy_buffer: Option<std::sync::Once>,
 }
 
 impl RuntimeUdpSocket {
@@ -58,7 +60,12 @@ impl RuntimeUdpSocket {
         if let Err(err) = udp_src::enable_recv_pktinfo(&socket) {
             tracing::debug!(?err, "enable udp pktinfo failed");
         }
-        Self { socket, context }
+        Self {
+            socket,
+            context,
+            #[cfg(target_os = "linux")]
+            proxy_buffer: None,
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -78,6 +85,26 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
     }
 
     async fn send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+        // A local proxy target can reply with a burst before the receive task runs.
+        #[cfg(target_os = "linux")]
+        if let Some(once) = &self.proxy_buffer
+            && addr.ip().is_loopback()
+        {
+            once.call_once(|| {
+                use nix::sys::socket::{getsockopt, setsockopt, sockopt};
+                const SIZE: usize = 2 * 1024 * 1024;
+                let socket = self.socket.as_ref();
+                // Linux reports twice the requested SO_RCVBUF.
+                if getsockopt(socket, sockopt::RcvBuf).unwrap_or(0) < 2 * SIZE {
+                    let _ = setsockopt(socket, sockopt::RcvBuf, &SIZE);
+                    if getsockopt(socket, sockopt::RcvBuf).unwrap_or(0) < 2 * SIZE
+                        && let Err(error) = setsockopt(socket, sockopt::RcvBufForce, &SIZE)
+                    {
+                        tracing::debug!(%error, "could not enlarge local UDP proxy receive buffer");
+                    }
+                }
+            });
+        }
         self.socket.send_to(data, addr).await
     }
 
@@ -192,10 +219,14 @@ impl VirtualUdpSocketFactory for RuntimeUdpSocketFactory {
 
     async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
         let socket = create_udp_socket(&options).await?;
-        Ok(Arc::new(RuntimeUdpSocket::new_with_context(
-            Arc::new(socket),
-            options.context,
-        )))
+        let socket = RuntimeUdpSocket::new_with_context(Arc::new(socket), options.context);
+        #[cfg(target_os = "linux")]
+        let socket = RuntimeUdpSocket {
+            proxy_buffer: (options.purpose == UdpSocketPurpose::ProxyNat)
+                .then(std::sync::Once::new),
+            ..socket
+        };
+        Ok(Arc::new(socket))
     }
 }
 

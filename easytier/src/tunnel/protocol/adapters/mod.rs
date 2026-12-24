@@ -17,6 +17,8 @@ pub(super) type ServerAdapter = Arc<dyn ServerProtocolUpgrader<RuntimeTcpSocket>
 pub(super) fn client_adapters(global_ctx: &ArcGlobalCtx) -> Vec<ClientAdapter> {
     let _ = global_ctx;
     [
+        #[cfg(feature = "dtls")]
+        crate::tunnel::dtls::client_adapter(global_ctx),
         #[cfg(feature = "websocket")]
         websocket::client_adapter(global_ctx),
         #[cfg(feature = "wireguard")]

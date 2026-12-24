@@ -589,6 +589,15 @@ impl Cli {
                 continue;
             }
 
+            #[cfg(feature = "dtls")]
+            if l.starts_with("dtls://") {
+                let url = url::Url::parse(&l)?;
+                if url.port().is_none() {
+                    anyhow::bail!("DTLS listener requires an explicit port: {}", l);
+                }
+                parsed.push(l);
+                continue;
+            }
             let (scheme, rest) = l.split_once(':').unwrap_or((&l, ""));
             let Ok(scheme) = scheme.parse::<IpScheme>() else {
                 anyhow::bail!("invalid listener: {}", l);
@@ -1862,6 +1871,23 @@ mod tests {
                 input
             );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "dtls")]
+    fn dtls_listener_requires_explicit_port() {
+        let url = "dtls://[::1]:11020".to_owned();
+        assert_eq!(
+            Cli::parse_listeners(false, vec![url.clone()]).unwrap(),
+            vec![url]
+        );
+        assert!(Cli::parse_listeners(false, vec!["dtls://localhost".into()]).is_err());
+        assert!(
+            Cli::parse_listeners(false, vec!["11010".into()])
+                .unwrap()
+                .iter()
+                .all(|url| !url.starts_with("dtls:"))
+        );
     }
 
     #[test]

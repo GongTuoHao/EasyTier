@@ -5,16 +5,12 @@ use easytier_core::{
     instance::{CoreConnectivityMode, CoreInstanceHostConfig},
     peers::credential_manager::CredentialStorage,
 };
-use strum::VariantArray as _;
 
 #[cfg(feature = "management")]
 use crate::common::credential_manager::runtime_credential_storage;
 #[cfg(test)]
 use crate::common::global_ctx::GlobalCtxEvent;
-use crate::{
-    common::{constants::EASYTIER_VERSION, global_ctx::ArcGlobalCtx},
-    tunnel::IpScheme,
-};
+use crate::common::{constants::EASYTIER_VERSION, global_ctx::ArcGlobalCtx};
 
 /// Projects only native Host policy and build capabilities. All TOML-derived
 /// Instance configuration is normalized by `easytier-core`.
@@ -67,7 +63,7 @@ pub(crate) fn runtime_core_host_config() -> CoreInstanceHostConfig {
         ignore_unsupported_config: false,
         connectivity: CoreConnectivityMode::Full,
         easytier_version: EASYTIER_VERSION.to_owned(),
-        endpoint_protocols: IpScheme::VARIANTS.iter().map(ToString::to_string).collect(),
+        endpoint_protocols: crate::common::config::endpoint_protocols().collect(),
     }
 }
 

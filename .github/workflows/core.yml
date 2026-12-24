@@ -1,6 +1,11 @@
 name: EasyTier Core
 
 on:
+  workflow_call:
+    inputs:
+      dtls:
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       sign_windows:
@@ -46,7 +51,7 @@ jobs:
         "easytier-core/Cargo.toml", "easytier-proto/Cargo.toml",
         ".github/workflows/core.yml", ".github/actions/prepare-pnpm/**"]
     outputs:
-      full_build: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'releases/') }}
+      full_build: ${{ inputs.dtls || github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'releases/') }}
       frontend_changed: ${{ steps.path_filter.outputs.frontend }}
       # Release builds must run even if they only change release metadata.
       should_skip: >-
@@ -58,12 +63,12 @@ jobs:
               steps.path_filter.outputs.relevant != 'true'
             )
           ) &&
-          github.event_name != 'workflow_dispatch' &&
+          inputs.dtls != true && github.event_name != 'workflow_dispatch' &&
           !startsWith(github.ref_name, 'releases/')
         }}
     steps:
       - id: skip_check
-        if: github.event_name != 'workflow_dispatch' && !startsWith(github.ref_name, 'releases/')
+        if: inputs.dtls != true && github.event_name != 'workflow_dispatch' && !startsWith(github.ref_name, 'releases/')
         uses: fkirc/skip-duplicate-actions@v5
         with:
           concurrent_skipping: 'same_content_newer'
@@ -211,6 +216,7 @@ jobs:
     env:
       NAME: easytier
       TARGET: ${{ matrix.TARGET }}
+      DTLS_FEATURE: ${{ inputs.dtls && ',dtls' || '' }}
       OS: ${{ matrix.OS }}
       OSS_BUCKET: ${{ secrets.ALIYUN_OSS_BUCKET }}
     needs:
@@ -281,17 +287,17 @@ jobs:
             FEATURES="jemalloc"
           fi
           
-          cargo $BUILD --release --target $TARGET --package=easytier-web --features=embed
+          cargo $BUILD --release --target $TARGET --package=easytier-web --features="embed${DTLS_FEATURE:+,easytier/dtls}"
           mv ./target/$TARGET/release/easytier-web"$SUFFIX" ./target/$TARGET/release/easytier-web-embed"$SUFFIX"
           
-          cargo $BUILD --release --target $TARGET --features=$FEATURES
+          cargo $BUILD --release --target $TARGET --features="${FEATURES}${DTLS_FEATURE}"
 
       - name: Build (MIPS)
         if: ${{ contains(matrix.TARGET, 'mips') }}
         env:
           RUSTC_BOOTSTRAP: 1
         run: |
-          cargo build -r --target $TARGET -Z build-std=std,panic_abort --package=easytier --features=jemalloc
+          cargo build -r --target $TARGET -Z build-std=std,panic_abort --package=easytier --features="jemalloc${DTLS_FEATURE}"
 
       - name: Compress
         run: |
@@ -350,6 +356,15 @@ jobs:
           name: easytier-${{ matrix.ARTIFACT_NAME }}
           path: |
             ./artifacts/*
+
+      - name: Check packaged Windows binaries
+        if: inputs.dtls && runner.os == 'Windows'
+        shell: pwsh
+        working-directory: artifacts
+        run: |
+          ./easytier-core.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./easytier-cli.exe --help
 
       - name: Prepare SignPath test artifact
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.sign_windows && contains(matrix.TARGET, 'windows') }}
